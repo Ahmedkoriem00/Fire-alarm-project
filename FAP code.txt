@@ -1,0 +1,131 @@
+#include <Servo.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+
+// ====== Pins ======
+const int FLAME_PIN      = 6;   // Flame sensor D0
+const int RELAY_PIN      = 7;   // Relay (water pump)
+const int BUZZER_PIN     = 8;   // Buzzer
+const int SCAN_SERVO_PIN = 9;   // Servo carrying the flame sensor
+const int PUMP_SERVO_PIN = 10;  // Servo carrying the pump nozzle
+
+// ====== Settings ======
+const bool FLAME_ACTIVE_LOW = true;  // الحساس بيدي HIGH عند النار
+const bool RELAY_ACTIVE_LOW = true;   // الريلاي Active LOW
+const int  BUZZER_FREQ      = 2200;   // تردد البازر
+
+const int PAN_MIN = 20;               // أقل زاوية للمسح
+const int PAN_MAX = 160;              // أقصى زاوية للمسح
+const int PUMP_OFFSET = 0;            // تعديل لو فوهة المضخة مش متظبطة مع الحساس
+
+const unsigned long SCAN_STEP_MS  = 15;    // سرعة المسح (أبطأ = الحساس يلحق يحس)
+const unsigned long PUMP_MOVE_MS  = 1;     // سرعة حركة سيرفو المضخة (أسرع)
+const unsigned long HOLD_AFTER_MS = 3000;  // يفضل شغال شوية بعد اختفاء النار
+
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+Servo scanServo;
+Servo pumpServo;
+
+int scanAngle = PAN_MIN;
+int pumpAngle = (PAN_MIN + PAN_MAX) / 2;
+int scanDirection = 1;
+int targetAngle = PAN_MIN;
+
+bool fireActive = false;
+unsigned long lastScanStep = 0;
+unsigned long lastPumpStep = 0;
+unsigned long lastFlameTime = 0;
+
+bool readFlame() {
+  int v = digitalRead(FLAME_PIN);
+  return FLAME_ACTIVE_LOW ? (v == LOW) : (v == HIGH);
+}
+
+void setPump(bool on) {
+  bool level = RELAY_ACTIVE_LOW ? !on : on;
+  digitalWrite(RELAY_PIN, level ? HIGH : LOW);
+}
+
+void showStatus(bool fire) {
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  if (fire) {
+    lcd.print("FIRE DETECTED");
+    lcd.setCursor(0, 1);
+    lcd.print("Angle: ");
+    lcd.print(targetAngle);
+    lcd.print(" deg");
+  } else {
+    lcd.print("SAFE");
+  }
+}
+
+void setup() {
+  Serial.begin(9600);
+
+  // فصل الريلاي فوراً قبل أي حاجة (مهم للـ Active LOW)
+  digitalWrite(RELAY_PIN, RELAY_ACTIVE_LOW ? HIGH : LOW);
+  pinMode(RELAY_PIN, OUTPUT);
+
+  pinMode(FLAME_PIN, INPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  noTone(BUZZER_PIN);
+
+  scanServo.attach(SCAN_SERVO_PIN);
+  pumpServo.attach(PUMP_SERVO_PIN);
+  scanServo.write(scanAngle);
+  pumpServo.write(pumpAngle);
+
+  lcd.init();
+  lcd.backlight();
+  showStatus(false);
+
+  Serial.println("Flame system ready");
+}
+
+void loop() {
+  unsigned long now = millis();
+  bool flameNow = readFlame();
+
+  // ===== اكتشاف النار =====
+  if (flameNow) {
+    lastFlameTime = now;
+    if (!fireActive) {
+      fireActive = true;
+      targetAngle = constrain(scanAngle + PUMP_OFFSET, 0, 180);
+      tone(BUZZER_PIN, BUZZER_FREQ);   // البازر يفضل يصوّت
+      setPump(true);                   // المضخة تشتغل فوراً
+      showStatus(true);
+      Serial.print("Fire at ");
+      Serial.println(scanAngle);
+    }
+  }
+
+  // ===== لما النار تختفي نستنى شوية ثم نرجع للمسح =====
+  if (fireActive && !flameNow && (now - lastFlameTime > HOLD_AFTER_MS)) {
+    fireActive = false;
+    setPump(false);
+    noTone(BUZZER_PIN);
+    showStatus(false);
+    Serial.println("Fire out - resume scan");
+  }
+
+  if (fireActive) {
+    // سيرفو الحساس واقف مكانه، سيرفو المضخة يتحرك ناحية النار
+    if (now - lastPumpStep >= PUMP_MOVE_MS && pumpAngle != targetAngle) {
+      lastPumpStep = now;
+      pumpAngle += (targetAngle > pumpAngle) ? 1 : -1;
+      pumpServo.write(pumpAngle);
+    }
+  }
+  else {
+    // ===== مسح عادي =====
+    if (now - lastScanStep >= SCAN_STEP_MS) {
+      lastScanStep = now;
+      scanAngle += scanDirection;
+      if (scanAngle >= PAN_MAX) { scanAngle = PAN_MAX; scanDirection = -1; }
+      if (scanAngle <= PAN_MIN) { scanAngle = PAN_MIN; scanDirection = 1; }
+      scanServo.write(scanAngle);
+    }
+  }
+}
